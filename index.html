@@ -1,0 +1,798 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Canopy Sling — One-Tap Jungle Pendulum Game</title>
+<meta name="description" content="Swing through the jungle canopy with one tap. Release at the perfect arc to grip the next branch. Free hyper-casual game — no install needed.">
+<meta property="og:title" content="Canopy Sling">
+<meta property="og:description" content="One-tap pendulum jungle game. Release. Fly. Grip. How far can you swing?">
+<meta property="og:type" content="website">
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#060d04;display:flex;justify-content:center;align-items:center;height:100vh;overflow:hidden;font-family:Arial,sans-serif}
+#wrap{position:relative;width:420px;max-width:100vw;height:750px;max-height:100vh}
+canvas{width:100%;height:100%;display:block;touch-action:none}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const LW = 420, LH = 750;
+let DPR = Math.min(window.devicePixelRatio || 1, 2);
+
+function resize() {
+  const r = document.getElementById('wrap').getBoundingClientRect();
+  canvas.width = r.width * DPR;
+  canvas.height = r.height * DPR;
+  ctx.setTransform(DPR * r.width / LW, 0, 0, DPR * r.height / LH, 0, 0);
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ── Constants ────────────────────────────────────────────────────────────
+const G = 0.38;
+const MONKEY_R = 13;
+const ANCHOR_R = 10;
+const CENTER_ZONE_BASE = 30;
+const EDGE_W = 18;
+const PHASE_NAMES = ['GROVE','CANOPY','HIGH CANOPY','STORM LAYER','APEX'];
+
+// ── State ────────────────────────────────────────────────────────────────
+let state, score, combo, bestCombo, highScore, cracks;
+let retryReady, retryTimer, runCount;
+let shakeX = 0, shakeY = 0, shakeDur = 0;
+let slowMoTimer = 0;
+let deathMsg = '';
+let camX = 0;
+let monkey = {};
+let anchors = [];
+let particles = [];
+let arcTrail = [];
+let bgOff = [0, 0, 0];
+
+// ── Helpers ──────────────────────────────────────────────────────────────
+function getPhase(s) {
+  if (s <= 15) return 0;
+  if (s <= 35) return 1;
+  if (s <= 60) return 2;
+  if (s <= 90) return 3;
+  return 4;
+}
+
+function gripHalf(s) { return Math.max(10, CENTER_ZONE_BASE - getPhase(s) * 4); }
+
+function comboColor(c) {
+  if (c >= 5) return `hsl(${280 + Math.sin(Date.now() * 0.008) * 20},100%,65%)`;
+  return ['#ffffff','#ffffff','#ffdd00','#ff8800','#ff3366'][Math.min(c,4)];
+}
+
+function wx2sx(wx) { return wx - camX + LW * 0.33; }
+
+function rnd(a, b) { return a + Math.random() * (b - a); }
+
+// ── Spawn anchor ─────────────────────────────────────────────────────────
+function spawnAnchor(wx, prevY) {
+  const p = getPhase(score);
+  const yMin = p >= 2 ? LH * 0.13 : LH * 0.20;
+  const yMax = p >= 2 ? LH * 0.66 : LH * 0.56;
+  let y = prevY !== undefined
+    ? Math.max(yMin, Math.min(yMax, prevY + rnd(-1,1) * (p >= 2 ? 160 : 80)))
+    : LH * 0.35;
+
+  const hazardChance = [0, 0.25, 0.45, 0.60, 0.70][p];
+  let hazard = null;
+  if (p >= 1 && Math.random() < hazardChance) {
+    const types = p >= 2 ? ['thorn','beehive','spider'] : ['thorn'];
+    hazard = { type: types[Math.floor(Math.random() * types.length)], side: Math.random() < 0.5 ? -1 : 1 };
+  }
+
+  return {
+    wx, y, gy: y,
+    gripHalf: gripHalf(score),
+    hazard,
+    moving: p >= 3 && Math.random() < 0.5,
+    swayPhase: Math.random() * Math.PI * 2,
+    swayAmp: 14,
+    swaySpeed: 0.035 + Math.random() * 0.02,
+    isSecondary: false,
+    secondaryTimer: 0,
+    vanished: false
+  };
+}
+
+// ── Init ─────────────────────────────────────────────────────────────────
+function init() {
+  state = 'playing';
+  score = 0; combo = 0; bestCombo = 0; cracks = 0;
+  slowMoTimer = 0; deathMsg = '';
+  retryReady = false; retryTimer = 0;
+  particles = []; arcTrail = [];
+  shakeX = 0; shakeY = 0; shakeDur = 0;
+  bgOff = [0, 0, 0];
+
+  anchors = [];
+  const a0 = spawnAnchor(0, LH * 0.36);
+  a0.y = LH * 0.36; a0.gy = a0.y;
+  anchors.push(a0);
+  for (let i = 1; i < 4; i++) {
+    const prev = anchors[anchors.length - 1];
+    anchors.push(spawnAnchor(prev.wx + rnd(220, 310), prev.y));
+  }
+
+  camX = a0.wx;
+
+  monkey = {
+    wx: a0.wx, y: a0.y,
+    vx: 0, vy: 0,
+    mode: 'swinging',
+    anchorIdx: 0,
+    angle: -0.65, omega: 0,
+    ropeLen: 120,
+    crackFlash: 0
+  };
+  // snap to pendulum start position
+  monkey.wx = a0.wx + monkey.ropeLen * Math.sin(monkey.angle);
+  monkey.y  = a0.y  + monkey.ropeLen * Math.cos(monkey.angle);
+}
+
+function startScreen() {
+  state = 'start';
+  highScore = parseInt(localStorage.getItem('canopy_hs') || '0');
+  runCount = 0;
+}
+
+// ── Input ────────────────────────────────────────────────────────────────
+function onTap(clientX, clientY) {
+  if (state === 'start') { runCount = 0; init(); return; }
+  if (state === 'playing') {
+    if (monkey.mode === 'swinging') release();
+    return;
+  }
+  if (state === 'gameover' && retryReady) {
+    // check share button first
+    const sy = LH * 0.845;
+    const ly = clientY !== undefined ? clientY : 0;
+    const lx = clientX !== undefined ? clientX : LW / 2;
+    if (lx > LW/2 - 80 && lx < LW/2 + 80 && ly > sy && ly < sy + 36) {
+      shareScore(); return;
+    }
+    if (ly > LH * 0.4) { runCount++; init(); }
+  }
+}
+
+canvas.addEventListener('pointerdown', e => {
+  const r = canvas.getBoundingClientRect();
+  const lx = (e.clientX - r.left) / r.width * LW;
+  const ly = (e.clientY - r.top) / r.height * LH;
+  onTap(lx, ly);
+});
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); onTap(LW/2, LH*0.6); }
+});
+
+// ── Release ──────────────────────────────────────────────────────────────
+function release() {
+  const a = anchors[monkey.anchorIdx];
+  // pendulum tangent velocity
+  const speed = monkey.ropeLen * monkey.omega;
+  monkey.vx = speed * Math.cos(monkey.angle);
+  monkey.vy = -speed * Math.sin(monkey.angle);
+  monkey.wx = a.wx + monkey.ropeLen * Math.sin(monkey.angle);
+  monkey.y  = a.y  + monkey.ropeLen * Math.cos(monkey.angle);
+  monkey.mode = 'flying';
+  spawnLeaves(wx2sx(monkey.wx), monkey.y);
+  arcTrail = [];
+}
+
+// ── Latch ─────────────────────────────────────────────────────────────────
+function latch(idx, isCenter) {
+  const a = anchors[idx];
+  if (isCenter) {
+    combo++; bestCombo = Math.max(bestCombo, combo); score++;
+    spawnRing(wx2sx(a.wx), a.y, '#ffdd00', true);
+    doShake(0, -2, 7);
+  } else {
+    combo = 0; cracks++; score++;
+    spawnRing(wx2sx(a.wx), a.y, '#aaaaaa', false);
+    monkey.crackFlash = 14;
+    doShake(4, 0, 10);
+    if (cracks >= 3) { die('Too many cracks!'); return; }
+  }
+
+  // compute new pendulum state
+  const dx = monkey.wx - a.wx;
+  const dy = monkey.y  - a.y;
+  const len = Math.sqrt(dx*dx + dy*dy);
+  const ang = Math.atan2(dx, dy);
+  const vt = monkey.vx * Math.cos(ang) - monkey.vy * Math.sin(ang);
+
+  monkey.anchorIdx = idx;
+  monkey.mode = 'swinging';
+  monkey.angle = ang;
+  monkey.omega = vt / Math.max(len, 40);
+  monkey.ropeLen = Math.max(60, Math.min(190, len));
+
+  // snap position
+  monkey.wx = a.wx + monkey.ropeLen * Math.sin(monkey.angle);
+  monkey.y  = a.y  + monkey.ropeLen * Math.cos(monkey.angle);
+
+  // prune old anchors
+  anchors = anchors.filter((_, i) => i >= idx);
+  monkey.anchorIdx = 0;
+  arcTrail = [];
+}
+
+// ── Die ───────────────────────────────────────────────────────────────────
+function die(msg) {
+  if (state !== 'playing') return;
+  state = 'dying';
+  deathMsg = msg;
+  slowMoTimer = 36;
+
+  if (monkey.mode === 'swinging') {
+    const a = anchors[monkey.anchorIdx];
+    monkey.wx = a.wx + monkey.ropeLen * Math.sin(monkey.angle);
+    monkey.y  = a.y  + monkey.ropeLen * Math.cos(monkey.angle);
+    monkey.vx = monkey.ropeLen * monkey.omega * Math.cos(monkey.angle);
+    monkey.vy = -monkey.ropeLen * monkey.omega * Math.sin(monkey.angle);
+    monkey.mode = 'flying';
+  }
+
+  // annotate how close
+  const na = anchors[1] || anchors[0];
+  if (na && (msg.startsWith('Missed') || msg.startsWith('Outside'))) {
+    const dx = Math.round(Math.abs(monkey.wx - na.wx));
+    deathMsg += ` (${dx}px away)`;
+  }
+
+  doShake(8, 3, 18);
+  if (score > highScore) {
+    highScore = score;
+    localStorage.setItem('canopy_hs', highScore);
+  }
+  bestCombo = Math.max(bestCombo, combo);
+}
+
+// ── Collision check ───────────────────────────────────────────────────────
+function checkCollision(idx) {
+  if (idx >= anchors.length) return;
+  const a = anchors[idx];
+  const dx = monkey.wx - a.wx;
+  const dy = monkey.y  - a.y;
+  const dist = Math.sqrt(dx*dx + dy*dy);
+  if (dist > MONKEY_R + ANCHOR_R + 10) return;
+
+  // hazard check
+  if (a.hazard && Math.sign(dx) === a.hazard.side) { die('Watch the hazard!'); return; }
+
+  const ax = Math.abs(dx);
+  if (ax <= a.gripHalf) latch(idx, true);
+  else if (ax <= a.gripHalf + EDGE_W) latch(idx, false);
+  else die('Outside the grip zone!');
+}
+
+// ── Update ────────────────────────────────────────────────────────────────
+function update(dt) {
+  // Parallax
+  bgOff[0] -= 0.05 * dt;
+  bgOff[1] -= 0.20 * dt;
+  bgOff[2] -= 0.60 * dt;
+
+  // Anchor sway
+  for (const a of anchors) {
+    if (a.moving) {
+      a.swayPhase += a.swaySpeed * dt;
+      a.y = a.gy + Math.sin(a.swayPhase) * a.swayAmp;
+    }
+    if (a.isSecondary) {
+      a.secondaryTimer -= dt;
+      if (a.secondaryTimer <= 0) a.vanished = true;
+    }
+  }
+  anchors = anchors.filter(a => !a.vanished);
+
+  if (monkey.mode === 'swinging') {
+    const a = anchors[monkey.anchorIdx];
+    if (!a) return;
+    const alpha = -(G / monkey.ropeLen) * Math.sin(monkey.angle);
+    monkey.omega += alpha * dt;
+    monkey.omega *= 0.9995;
+    monkey.angle += monkey.omega * dt;
+    monkey.wx = a.wx + monkey.ropeLen * Math.sin(monkey.angle);
+    monkey.y  = a.y  + monkey.ropeLen * Math.cos(monkey.angle);
+    arcTrail.push({ wx: monkey.wx, y: monkey.y, t: Date.now() });
+  } else {
+    monkey.vy += G * dt;
+    monkey.wx += monkey.vx * dt;
+    monkey.y  += monkey.vy * dt;
+    arcTrail.push({ wx: monkey.wx, y: monkey.y, t: Date.now() });
+    checkCollision(monkey.anchorIdx + 1);
+    // overshot or fell
+    const na = anchors[monkey.anchorIdx + 1];
+    if (na && monkey.wx > na.wx + 120 && monkey.vy > 0) die('Missed the branch!');
+    if (monkey.y > LH + 60) die('Missed the branch!');
+  }
+
+  // trim arc trail
+  const now = Date.now();
+  while (arcTrail.length && now - arcTrail[0].t > 420) arcTrail.shift();
+
+  // camera
+  const targetCam = monkey.mode === 'swinging'
+    ? anchors[monkey.anchorIdx].wx
+    : monkey.wx;
+  camX += (targetCam - camX) * 0.07 * dt;
+
+  // spawn anchors
+  while (anchors.length < monkey.anchorIdx + 5) {
+    const prev = anchors[anchors.length - 1];
+    const na = spawnAnchor(prev.wx + rnd(220, 320), prev.y);
+    anchors.push(na);
+    if (getPhase(score) >= 4 && Math.random() < 0.4) {
+      const sa = spawnAnchor(prev.wx + rnd(200, 330), na.y + rnd(-60, 60));
+      sa.isSecondary = true; sa.secondaryTimer = 48;
+      anchors.push(sa);
+    }
+  }
+
+  // shake decay
+  if (shakeDur > 0) {
+    shakeDur -= dt;
+    if (shakeDur <= 0) { shakeX = 0; shakeY = 0; }
+    else {
+      shakeX = (Math.random() - 0.5) * 7 * (shakeDur / 18);
+      shakeY = (Math.random() - 0.5) * 4 * (shakeDur / 18);
+    }
+  }
+
+  // particles
+  for (const p of particles) {
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vy += 0.12 * dt;
+    p.life -= dt;
+    p.alpha = Math.max(0, p.life / p.maxLife);
+  }
+  particles = particles.filter(p => p.life > 0);
+  if (monkey.crackFlash > 0) monkey.crackFlash -= dt;
+}
+
+function updateDying(dt) {
+  const sf = 0.18;
+  monkey.vy += G * sf * dt;
+  monkey.wx += monkey.vx * sf * dt;
+  monkey.y  += monkey.vy * sf * dt;
+  slowMoTimer -= dt;
+  bgOff[0] -= 0.05 * sf * dt;
+  bgOff[1] -= 0.20 * sf * dt;
+  bgOff[2] -= 0.60 * sf * dt;
+  for (const p of particles) {
+    p.x += p.vx * sf * dt; p.y += p.vy * sf * dt;
+    p.life -= sf * dt; p.alpha = Math.max(0, p.life / p.maxLife);
+  }
+  particles = particles.filter(p => p.life > 0);
+  if (slowMoTimer <= 0) { state = 'gameover'; retryTimer = 120; }
+}
+
+// ── Particles ────────────────────────────────────────────────────────────
+function spawnRing(sx, sy, color, big) {
+  const n = big ? 16 : 8;
+  for (let i = 0; i < n; i++) {
+    const ang = (i / n) * Math.PI * 2;
+    const spd = big ? rnd(2, 5) : rnd(1, 3);
+    particles.push({ x:sx, y:sy, vx:Math.cos(ang)*spd, vy:Math.sin(ang)*spd,
+      life: big?32:20, maxLife:big?32:20, alpha:1, color,
+      size: big ? rnd(3,5) : rnd(2,3), leaf:false });
+  }
+}
+function spawnLeaves(sx, sy) {
+  for (let i = 0; i < 10; i++) {
+    const ang = -Math.PI/2 + (Math.random()-0.5)*Math.PI;
+    particles.push({ x:sx, y:sy, vx:Math.cos(ang)*rnd(1,4), vy:Math.sin(ang)*rnd(1,4)-2,
+      life:28, maxLife:28, alpha:1,
+      color:`hsl(${rnd(90,130)},80%,50%)`, size:rnd(2,5), leaf:true });
+  }
+}
+
+function doShake(x, y, d) { shakeX = x; shakeY = y; shakeDur = d; }
+
+// ── Draw background ───────────────────────────────────────────────────────
+function drawBG() {
+  const grd = ctx.createLinearGradient(0, 0, 0, LH);
+  grd.addColorStop(0, '#091405');
+  grd.addColorStop(0.45, '#142808');
+  grd.addColorStop(1, '#081a04');
+  ctx.fillStyle = grd;
+  ctx.fillRect(0, 0, LW, LH);
+
+  // layer 1 distant
+  ctx.fillStyle = 'rgba(12,38,8,0.45)';
+  drawSil((((bgOff[0] * LW) % LW) + LW) % LW - LW, 0.52);
+  drawSil((((bgOff[0] * LW) % LW) + LW) % LW, 0.52);
+
+  // layer 2 mid
+  ctx.fillStyle = 'rgba(8,48,6,0.65)';
+  drawSil((((bgOff[1] * LW) % LW) + LW) % LW - LW, 0.72);
+  drawSil((((bgOff[1] * LW) % LW) + LW) % LW, 0.72);
+
+  // layer 3 fg branches
+  ctx.strokeStyle = 'rgba(3,14,2,0.85)';
+  ctx.lineWidth = 5;
+  const fOff = (((bgOff[2] * LW * 2) % LW) + LW) % LW;
+  drawBranches(fOff - LW);
+  drawBranches(fOff);
+}
+
+function drawSil(ox, scale) {
+  ctx.beginPath(); ctx.moveTo(ox, LH);
+  for (let x = 0; x <= LW + 20; x += 25) {
+    const h = 180 + Math.sin(x * 0.031) * 70 + Math.sin(x * 0.073) * 35;
+    ctx.lineTo(ox + x, LH * scale - h * scale);
+  }
+  ctx.lineTo(ox + LW + 20, LH); ctx.closePath(); ctx.fill();
+}
+
+function drawBranches(ox) {
+  for (let i = 0; i < 3; i++) {
+    const bx = ox + i * (LW / 3 + 20);
+    const by = LH * (0.08 + i * 0.06);
+    ctx.beginPath();
+    ctx.moveTo(bx, by);
+    ctx.quadraticCurveTo(bx + 55, by + 25, bx + 110, by + 8);
+    ctx.stroke();
+  }
+}
+
+// ── Draw anchor ──────────────────────────────────────────────────────────
+function drawAnchor(a) {
+  if (a.vanished) return;
+  const sx = wx2sx(a.wx), sy = a.y;
+  if (sx < -60 || sx > LW + 60) return;
+
+  // branch
+  ctx.strokeStyle = '#5a3a10'; ctx.lineWidth = 9; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(sx - 35, sy - 5); ctx.lineTo(sx + 35, sy - 5); ctx.stroke();
+
+  // edge zones
+  ctx.fillStyle = 'rgba(180,120,50,0.22)';
+  ctx.fillRect(sx - a.gripHalf - EDGE_W, sy - 7, EDGE_W, 14);
+  ctx.fillRect(sx + a.gripHalf, sy - 7, EDGE_W, 14);
+
+  // center zone
+  const cz = combo >= 5 ? `hsl(${280+Math.sin(Date.now()*.008)*20},80%,55%)` : combo >= 3 ? '#ff8800' : '#44ee44';
+  ctx.fillStyle = cz + '44';
+  ctx.fillRect(sx - a.gripHalf, sy - 7, a.gripHalf * 2, 14);
+  ctx.strokeStyle = cz; ctx.lineWidth = 1.5;
+  ctx.strokeRect(sx - a.gripHalf, sy - 8, a.gripHalf * 2, 16);
+
+  // knot
+  ctx.fillStyle = '#7a5020';
+  ctx.beginPath(); ctx.arc(sx, sy, ANCHOR_R, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#9a7030'; ctx.lineWidth = 2; ctx.stroke();
+
+  // hazard
+  if (a.hazard) {
+    const hx = sx + a.hazard.side * (a.gripHalf + EDGE_W * 0.5);
+    drawHazard(hx, sy, a.hazard.type);
+  }
+
+  // secondary countdown bar
+  if (a.isSecondary && a.secondaryTimer > 0) {
+    const frac = a.secondaryTimer / 48;
+    ctx.fillStyle = `hsl(${frac*60},100%,60%)`;
+    ctx.fillRect(sx - 22, sy + 17, 44 * frac, 4);
+  }
+}
+
+function drawHazard(x, y, type) {
+  if (type === 'thorn') {
+    ctx.strokeStyle = '#cc3300'; ctx.lineWidth = 2;
+    for (let i = -2; i <= 2; i++) {
+      ctx.beginPath(); ctx.moveTo(x + i*6, y+6); ctx.lineTo(x + i*6+3, y-6); ctx.stroke();
+    }
+  } else if (type === 'beehive') {
+    ctx.fillStyle = '#ddaa00';
+    ctx.beginPath(); ctx.arc(x, y-9, 8, 0, Math.PI*2); ctx.fill();
+    ctx.strokeStyle = '#886600'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.strokeStyle = '#332200'; ctx.lineWidth = 1.5;
+    for (let i = -1; i <= 1; i++) {
+      ctx.beginPath(); ctx.moveTo(x+i*4, y-3); ctx.lineTo(x+i*4, y-13); ctx.stroke();
+    }
+  } else {
+    ctx.fillStyle = '#440044';
+    ctx.beginPath(); ctx.arc(x, y-7, 7, 0, Math.PI*2); ctx.fill();
+    ctx.strokeStyle = '#990099'; ctx.lineWidth = 2;
+    for (let i = 0; i < 4; i++) {
+      const ang = (i/4)*Math.PI*2 + 0.4;
+      ctx.beginPath(); ctx.moveTo(x, y-7); ctx.lineTo(x+Math.cos(ang)*12, y-7+Math.sin(ang)*9); ctx.stroke();
+    }
+  }
+}
+
+// ── Draw rope ────────────────────────────────────────────────────────────
+function drawRope() {
+  if (monkey.mode !== 'swinging') return;
+  const a = anchors[monkey.anchorIdx]; if (!a) return;
+  const ax = wx2sx(a.wx), mx = wx2sx(monkey.wx);
+  const col = comboColor(combo);
+  if (combo >= 3) {
+    ctx.save(); ctx.globalAlpha = 0.2; ctx.strokeStyle = col;
+    ctx.lineWidth = combo >= 5 ? 9 : 6;
+    ctx.beginPath(); ctx.moveTo(ax, a.y); ctx.lineTo(mx, monkey.y); ctx.stroke();
+    ctx.restore();
+  }
+  ctx.strokeStyle = col; ctx.lineWidth = 2.5; ctx.globalAlpha = 0.9;
+  ctx.beginPath(); ctx.moveTo(ax, a.y); ctx.lineTo(mx, monkey.y); ctx.stroke();
+  ctx.globalAlpha = 1;
+}
+
+// ── Draw arc trail ───────────────────────────────────────────────────────
+function drawArcTrail() {
+  if (arcTrail.length < 2) return;
+  const now = Date.now();
+  ctx.setLineDash([4, 6]);
+  for (let i = 1; i < arcTrail.length; i++) {
+    const p0 = arcTrail[i-1], p1 = arcTrail[i];
+    const age = now - p1.t;
+    const alpha = Math.max(0, (1 - age/420) * 0.55);
+    ctx.strokeStyle = `rgba(160,255,120,${alpha})`;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(wx2sx(p0.wx), p0.y);
+    ctx.lineTo(wx2sx(p1.wx), p1.y);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+}
+
+// ── Draw monkey ──────────────────────────────────────────────────────────
+function drawMonkey() {
+  const sx = wx2sx(monkey.wx), sy = monkey.y;
+
+  if (monkey.crackFlash > 0) {
+    ctx.save(); ctx.globalAlpha = (monkey.crackFlash / 14) * 0.5;
+    ctx.fillStyle = '#ff2200'; ctx.fillRect(0, 0, LW, LH);
+    ctx.restore();
+  }
+
+  const col = comboColor(combo);
+  if (combo >= 2) {
+    ctx.save();
+    const pulse = combo >= 5 ? 0.3 + Math.sin(Date.now()*.01)*0.12 : 0.25;
+    ctx.globalAlpha = pulse; ctx.fillStyle = col;
+    ctx.beginPath(); ctx.arc(sx, sy, MONKEY_R + 9, 0, Math.PI*2); ctx.fill();
+    ctx.restore();
+  }
+
+  // body
+  ctx.fillStyle = '#8b5e3c';
+  ctx.beginPath(); ctx.arc(sx, sy, MONKEY_R, 0, Math.PI*2); ctx.fill();
+  // face
+  ctx.fillStyle = '#c8956c';
+  ctx.beginPath(); ctx.arc(sx+2, sy-1, MONKEY_R * 0.55, 0, Math.PI*2); ctx.fill();
+  // eyes
+  ctx.fillStyle = '#111';
+  ctx.beginPath(); ctx.arc(sx-1, sy-3, 2.2, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(sx+5, sy-3, 2.2, 0, Math.PI*2); ctx.fill();
+  // eye glint
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(sx+0, sy-4, 0.8, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(sx+6, sy-4, 0.8, 0, Math.PI*2); ctx.fill();
+  // tail
+  ctx.strokeStyle = '#8b5e3c'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(sx - MONKEY_R, sy+2);
+  ctx.quadraticCurveTo(sx - MONKEY_R - 12, sy+16, sx - MONKEY_R - 6, sy+22);
+  ctx.stroke();
+}
+
+// ── Draw particles ───────────────────────────────────────────────────────
+function drawParticles() {
+  for (const p of particles) {
+    ctx.save(); ctx.globalAlpha = p.alpha;
+    if (p.leaf) {
+      ctx.fillStyle = p.color;
+      ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.x * 0.12);
+      ctx.fillRect(-p.size/2, -p.size/3, p.size, p.size * 0.65);
+      ctx.restore();
+    } else {
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI*2); ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+// ── Draw HUD ─────────────────────────────────────────────────────────────
+function drawHUD() {
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 32px Arial';
+  ctx.fillText(score, LW/2, 44);
+
+  if (combo > 0) {
+    ctx.fillStyle = comboColor(combo);
+    ctx.font = 'bold 17px Arial';
+    ctx.fillText('×' + combo, LW/2, 66);
+  }
+
+  // crack indicators
+  for (let i = 0; i < 3; i++) {
+    const cx = 18 + i * 24, cy = 32;
+    ctx.fillStyle = i < cracks ? (cracks >= 2 ? '#ff2200' : '#ff8800') : '#1e3018';
+    ctx.beginPath(); ctx.arc(cx, cy, 8, 0, Math.PI*2); ctx.fill();
+    if (i < cracks) {
+      ctx.strokeStyle = '#ff0'; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(cx, cy, 8, 0, Math.PI*2); ctx.stroke();
+    }
+  }
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = 'rgba(180,255,120,0.45)';
+  ctx.font = '11px Arial';
+  ctx.fillText(PHASE_NAMES[getPhase(score)], LW - 10, 20);
+  ctx.fillText('BEST ' + highScore, LW - 10, 36);
+}
+
+// ── Draw start screen ─────────────────────────────────────────────────────
+function drawStart() {
+  ctx.fillStyle = 'rgba(0,8,0,0.72)';
+  ctx.fillRect(0, 0, LW, LH);
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#44ee44';
+  ctx.font = 'bold 52px Arial';
+  ctx.fillText('CANOPY', LW/2, LH * 0.30);
+  ctx.fillStyle = '#aaff44';
+  ctx.font = 'bold 52px Arial';
+  ctx.fillText('SLING', LW/2, LH * 0.30 + 58);
+
+  ctx.fillStyle = 'rgba(180,255,140,0.75)';
+  ctx.font = '15px Arial';
+  ctx.fillText('Tap to release the vine', LW/2, LH * 0.30 + 106);
+  ctx.fillText('Land in the green zone to chain combos', LW/2, LH * 0.30 + 126);
+  ctx.fillText('3 edge grips = death', LW/2, LH * 0.30 + 146);
+
+  if (highScore > 0) {
+    ctx.fillStyle = '#ffdd44';
+    ctx.font = 'bold 20px Arial';
+    ctx.fillText('Best: ' + highScore, LW/2, LH * 0.30 + 180);
+  }
+
+  const pulse = 0.65 + Math.sin(Date.now() * 0.004) * 0.35;
+  ctx.fillStyle = `rgba(100,255,100,${pulse})`;
+  ctx.font = 'bold 22px Arial';
+  ctx.fillText('TAP TO START', LW/2, LH * 0.80);
+}
+
+// ── Draw game over ────────────────────────────────────────────────────────
+function drawGameOver() {
+  ctx.fillStyle = 'rgba(0,6,0,0.82)';
+  ctx.fillRect(0, 0, LW, LH);
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ff4444';
+  ctx.font = 'bold 44px Arial';
+  ctx.fillText('GAME OVER', LW/2, LH * 0.26);
+
+  ctx.fillStyle = 'rgba(255,200,130,0.9)';
+  ctx.font = '14px Arial';
+  ctx.fillText(deathMsg, LW/2, LH * 0.26 + 40);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 30px Arial';
+  ctx.fillText('Score: ' + score, LW/2, LH * 0.44);
+
+  ctx.fillStyle = comboColor(bestCombo);
+  ctx.font = '20px Arial';
+  ctx.fillText('Best Combo: ×' + bestCombo, LW/2, LH * 0.44 + 36);
+
+  if (score > 0 && score >= highScore) {
+    ctx.fillStyle = '#ffdd00';
+    ctx.font = 'bold 17px Arial';
+    ctx.fillText('NEW BEST!', LW/2, LH * 0.44 + 66);
+  }
+
+  ctx.fillStyle = 'rgba(140,255,120,0.8)';
+  ctx.font = '14px Arial';
+  ctx.fillText('Reached: ' + PHASE_NAMES[getPhase(score)], LW/2, LH * 0.44 + 90);
+
+  ctx.fillStyle = 'rgba(100,180,100,0.45)';
+  ctx.font = '12px Arial';
+  ctx.fillText('Run #' + (runCount + 1), LW/2, LH * 0.44 + 110);
+
+  if (retryReady) {
+    const pulse = 0.65 + Math.sin(Date.now() * 0.006) * 0.35;
+    ctx.fillStyle = `rgba(80,255,80,${pulse})`;
+    ctx.font = 'bold 22px Arial';
+    ctx.fillText('TAP LOWER HALF TO RETRY', LW/2, LH * 0.76);
+
+    // share button
+    const sy = LH * 0.845;
+    ctx.fillStyle = 'rgba(50,180,50,0.18)';
+    roundRect(LW/2 - 82, sy, 164, 38, 8);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(80,220,80,0.55)'; ctx.lineWidth = 1.5;
+    roundRect(LW/2 - 82, sy, 164, 38, 8);
+    ctx.stroke();
+    ctx.fillStyle = '#aaffaa'; ctx.font = '15px Arial';
+    ctx.fillText('🌿 Share Score', LW/2, sy + 24);
+  } else {
+    const frac = 1 - retryTimer / 120;
+    ctx.fillStyle = 'rgba(60,180,60,0.35)';
+    ctx.fillRect(LW/2 - 65, LH * 0.76, 130 * frac, 4);
+  }
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x+r, y); ctx.lineTo(x+w-r, y); ctx.arcTo(x+w,y,x+w,y+r,r);
+  ctx.lineTo(x+w,y+h-r); ctx.arcTo(x+w,y+h,x+w-r,y+h,r);
+  ctx.lineTo(x+r,y+h); ctx.arcTo(x,y+h,x,y+h-r,r);
+  ctx.lineTo(x,y+r); ctx.arcTo(x,y,x+r,y,r); ctx.closePath();
+}
+
+// ── Share ─────────────────────────────────────────────────────────────────
+function shareScore() {
+  const phase = PHASE_NAMES[getPhase(score)];
+  const url = location.href.split('?')[0] + '?challenge=' + score;
+  const text = `I reached ${phase} with a ×${bestCombo} combo in Canopy Sling 🐒 Can you beat it?`;
+  if (navigator.share) navigator.share({ title: 'Canopy Sling', text, url }).catch(() => {});
+  else navigator.clipboard.writeText(text + ' ' + url).then(() => alert('Copied!')).catch(() => {});
+}
+
+// ── Challenge param ───────────────────────────────────────────────────────
+const _chal = parseInt(new URLSearchParams(location.search).get('challenge') || '0');
+
+// ── Game loop ─────────────────────────────────────────────────────────────
+let lastTs = 0;
+function loop(ts) {
+  const dt = Math.min((ts - lastTs) / 16.67, 3);
+  lastTs = ts;
+
+  ctx.save();
+  ctx.translate(shakeX, shakeY);
+  drawBG();
+
+  if (state === 'start') {
+    drawStart();
+  } else if (state === 'playing' || state === 'dying') {
+    for (let i = Math.max(0, monkey.anchorIdx - 1); i < anchors.length; i++) drawAnchor(anchors[i]);
+    drawArcTrail();
+    drawRope();
+    drawParticles();
+    drawMonkey();
+    drawHUD();
+    if (state === 'playing') update(dt);
+    else updateDying(dt);
+  } else if (state === 'gameover') {
+    for (const a of anchors) drawAnchor(a);
+    drawArcTrail();
+    drawParticles();
+    drawMonkey();
+    if (!retryReady) { retryTimer -= dt; if (retryTimer <= 0) retryReady = true; }
+    drawGameOver();
+  }
+
+  // challenge banner
+  if (_chal > 0 && state === 'playing' && score < _chal) {
+    ctx.fillStyle = 'rgba(255,220,60,0.88)';
+    ctx.font = 'bold 13px Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText(`Challenge: beat ${_chal}`, LW/2, LH - 16);
+  }
+
+  ctx.restore();
+  requestAnimationFrame(loop);
+}
+
+// ── Boot ──────────────────────────────────────────────────────────────────
+highScore = parseInt(localStorage.getItem('canopy_hs') || '0');
+startScreen();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
